@@ -82,3 +82,32 @@ $0. Free Gemini tier, SQLite, in-browser code execution, free hosting.
 ## Human oversight and safety
 
 The tutor never sends external messages. Student code runs only in the browser, never on the server. API keys are server-side and excluded from Git.
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser (student's machine)"]
+    UI["Monaco editor + chat UI"]
+    SBX["Pyodide sandbox<br/>Web Worker, 5 s limit, no network"]
+  end
+
+  subgraph Backend["Backend (FastAPI, localhost:8000)"]
+    API["API endpoints<br/>/sessions /reply /attempt /summary"]
+    SCH["Pydantic schema checks"]
+    VAL["Hint controller + validator<br/>plain Python, no LLM"]
+  end
+
+  DB[("SQLite<br/>TutorSession, DialogueTurn, Attempt")]
+  LLM["Gemini API<br/>free tier, backend only"]
+
+  UI -- "student code" --> SBX
+  SBX -- "output / error" --> UI
+  UI -- "HTTP / JSON" --> API
+  API -- "diagnose, hint, evaluate, summarise" --> LLM
+  LLM -- "JSON output" --> SCH
+  SCH -- "typed turn" --> VAL
+  VAL -- "approved turn (or retry up to 3x, then fallback)" --> API
+  API -- "save sessions, turns, attempts" --> DB
+```
+
+The validator rejects a leaked fix, an early code block, more than one question, and a wrong hint level. Student code never runs on the server.
