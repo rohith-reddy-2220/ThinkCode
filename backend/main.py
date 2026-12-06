@@ -1,3 +1,5 @@
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
 import json
 from datetime import datetime, timezone
 
@@ -252,3 +254,9 @@ def summary(sid: int):
             print(f"[summary] LLM/parse error: {type(e).__name__}: {str(e)[:300]}")
             out = {"summary": "Summary unavailable right now.", "exercise": ""}
         return {**facts, **out}
+
+app.mount(
+    "/",
+    StaticFiles(directory=Path(__file__).resolve().parent.parent / "frontend", html=True),
+    name="frontend",
+)

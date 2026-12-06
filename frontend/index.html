@@ -73,7 +73,7 @@
 
   <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.0/min/vs/loader.js"></script>
   <script>
-    const API = "http://127.0.0.1:8000";
+    const API = location.port === "3000" ? "http://127.0.0.1:8000" : "";
     const STARTER = "numbers = [10, 20, 30, 40]\nfor i in range(len(numbers)):\n    print(numbers[i+1])";
     let editor = null, worker = null, pythonReady = false, sid = null, busy = false;
 
