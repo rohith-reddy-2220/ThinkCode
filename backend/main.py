@@ -1,12 +1,13 @@
 import json
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
-from model import engine, TutorSession, DialogueTurn
-from schemas import Diagnosis, Turn, Evaluation
+from model import engine, TutorSession, DialogueTurn, Attempt
+from schemas import Diagnosis, Turn, Evaluation, AttemptFeedback
 from llm import ask_json
 from tutor_logic import validate_turn, next_hint_level, update_streak
 
@@ -43,6 +44,17 @@ using the hidden diagnosis. Return ONLY JSON: {"evaluation": "understood" or "pa
 - understood: the reply shows they grasp the actual cause of the bug
 - partial: the reply is on the right track but incomplete
 - off_track: the reply is wrong, irrelevant, or empty"""
+
+FEEDBACK_SYS = """You review a student's revised code in a Socratic debugging session.
+Compare the revised code and its observed output with the hidden diagnosis.
+Do NOT write corrected code and do NOT quote the fix.
+Say what improved and what is still wrong, in 2-3 sentences.
+Return ONLY JSON: {"resolved": true or false, "feedback": "..."}"""
+
+SUMMARY_SYS = """Write a short, honest session summary for a student, and ONE similar practice exercise
+(a different problem on the same concept, not the same code).
+Use ONLY the facts given. Do not claim mastery unless resolved is true.
+Return ONLY JSON: {"summary": "...", "exercise": "..."}"""
 
 
 def history_text(db, sid):
@@ -174,3 +186,69 @@ def reply(sid: int, req: ReplyReq):
             "hint_level": s.hint_level,
             "validation": validation,
         }
+
+class AttemptReq(BaseModel):
+    code: str
+    output: str = ""
+
+
+@app.post("/sessions/{sid}/attempt")
+def attempt(sid: int, req: AttemptReq):
+    with Session(engine) as db:
+        s = db.get(TutorSession, sid)
+        if not s:
+            raise HTTPException(404, "session not found")
+        try:
+            fb = AttemptFeedback(
+                **ask_json(
+                    FEEDBACK_SYS,
+                    f"Hidden diagnosis: {s.diagnosis_json}\n"
+                    f"Original code:\n{s.code}\n"
+                    f"Revised code:\n{req.code}\n"
+                    f"Observed output:\n{req.output}",
+                )
+            )
+        except Exception as e:
+            msg = f"[attempt] LLM/parse error: {type(e).__name__}: {str(e)[:500]}"
+            print(msg)
+            with open("last_error.txt", "w", encoding="utf-8") as f:
+                f.write(msg)
+            raise HTTPException(502, "Could not review the attempt. Please try again.")
+
+        # Safety net: feedback must never contain a line of the reference fix
+        diag = Diagnosis(**json.loads(s.diagnosis_json))
+        reason = validate_turn(
+            Turn(type="hint", text=fb.feedback, hint_level=4), 4, diag.reference_fix
+        )
+        if reason is not None:
+            fb.feedback = "Re-read the error and compare your change with what the code should do."
+
+        db.add(Attempt(session_id=sid, code=req.code, output=req.output, resolved=fb.resolved))
+        if fb.resolved:
+            s.completed_at = datetime.now(timezone.utc)
+            db.add(s)
+        db.commit()
+        return fb.model_dump()
+
+
+@app.get("/sessions/{sid}/summary")
+def summary(sid: int):
+    with Session(engine) as db:
+        s = db.get(TutorSession, sid)
+        if not s:
+            raise HTTPException(404, "session not found")
+        attempts = db.exec(select(Attempt).where(Attempt.session_id == sid)).all()
+        turns = db.exec(select(DialogueTurn).where(DialogueTurn.session_id == sid)).all()
+        tutor_levels = [t.hint_level for t in turns if t.role == "tutor"]
+        facts = {
+            "concept": json.loads(s.diagnosis_json)["concept"],
+            "attempts": len(attempts),
+            "resolved": any(a.resolved for a in attempts),
+            "max_hint_level": max(tutor_levels or [1]),
+        }
+        try:
+            out = ask_json(SUMMARY_SYS, json.dumps(facts))
+        except Exception as e:
+            print(f"[summary] LLM/parse error: {type(e).__name__}: {str(e)[:300]}")
+            out = {"summary": "Summary unavailable right now.", "exercise": ""}
+        return {**facts, **out}

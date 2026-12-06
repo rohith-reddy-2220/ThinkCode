@@ -4,3 +4,5 @@ __pycache__/
 node_modules/
 *.db
 .next/
+.venv/
+last_error.txt
