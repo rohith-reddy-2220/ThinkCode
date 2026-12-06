@@ -111,3 +111,6 @@ flowchart LR
 ```
 
 The validator rejects a leaked fix, an early code block, more than one question, and a wrong hint level. Student code never runs on the server.
+## Data model
+
+![ERD](docserd.png)
