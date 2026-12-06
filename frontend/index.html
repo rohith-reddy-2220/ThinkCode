@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ThinkCode: Socratic Debugging Tutor</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f5f6f8; color: #1d2433; }
+    header { background: #1d2433; color: white; padding: 12px 20px; }
+    header h1 { margin: 0; font-size: 20px; }
+    main { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 16px; }
+    @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+    section { background: white; border-radius: 8px; padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.1); min-width: 0; }
+    h2 { margin: 0 0 8px; font-size: 16px; }
+    #editor { height: 300px; border: 1px solid #ddd; }
+    pre#output { background: #111; color: #9fe870; padding: 8px; height: 110px; overflow: auto; margin: 8px 0; font-size: 13px; white-space: pre-wrap; }
+    button { background: #2563eb; color: white; border: 0; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 14px; }
+    button:disabled { background: #9ca3af; cursor: not-allowed; }
+    button.green { background: #16a34a; }
+    button.gray { background: #4b5563; }
+    button.outline { background: white; color: #1d2433; border: 1px solid #9ca3af; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .badge { background: #e0e7ff; color: #3730a3; padding: 4px 10px; border-radius: 12px; font-weight: 600; font-size: 13px; }
+    #chat { height: 300px; overflow-y: auto; border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+    .msg { padding: 8px 10px; border-radius: 8px; max-width: 90%; white-space: pre-wrap; font-size: 14px; }
+    .tutor { background: #eff6ff; align-self: flex-start; }
+    .student { background: #f3f4f6; align-self: flex-end; }
+    .system { background: #fef9c3; align-self: center; font-size: 13px; }
+    #answer { flex: 1; padding: 8px; border: 1px solid #9ca3af; border-radius: 6px; font-size: 14px; min-width: 120px; }
+    #error { background: #fee2e2; padding: 8px; border-radius: 6px; margin-top: 8px; display: none; }
+    #feedback { padding: 8px; border-radius: 6px; margin-top: 8px; display: none; }
+    #feedback.ok { background: #dcfce7; }
+    #feedback.no { background: #fef9c3; }
+    #summary { border: 1px solid #fcd34d; background: #fffbeb; padding: 10px; border-radius: 6px; margin-top: 8px; display: none; }
+    details { margin-top: 8px; font-size: 13px; border: 1px solid #e5e7eb; padding: 6px 8px; border-radius: 6px; }
+    .empty { color: #6b7280; }
+  </style>
+</head>
+<body>
+  <header><h1>ThinkCode: Socratic Debugging Tutor</h1></header>
+  <main>
+    <section>
+      <h2>Your code (Python)</h2>
+      <div id="editor"></div>
+      <pre id="output">Output appears here</pre>
+      <div class="row">
+        <button id="runBtn" class="gray">Run code</button>
+        <button id="startBtn">Start debugging</button>
+        <button id="attemptBtn" class="green" disabled>Submit revised attempt</button>
+        <button id="endBtn" class="outline" disabled>End session</button>
+      </div>
+      <div id="feedback"></div>
+    </section>
+
+    <section>
+      <div class="bar">
+        <h2 style="margin:0">Tutor</h2>
+        <span class="badge" id="level">Hint level: -</span>
+      </div>
+      <div id="chat"><div class="empty">Write or paste buggy code, then click "Start debugging".</div></div>
+      <div class="row">
+        <input id="answer" placeholder="Your answer..." disabled>
+        <button id="sendBtn" disabled>Send</button>
+        <button id="stuckBtn" class="outline" disabled>I'm stuck</button>
+      </div>
+      <div id="error"></div>
+      <div id="summary"></div>
+      <details id="reasoning" style="display:none"><summary>Tutor reasoning (for judges)</summary><div id="reasoningBody"></div></details>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.0/min/vs/loader.js"></script>
+  <script>
+    const API = "http://127.0.0.1:8000";
+    const STARTER = "numbers = [10, 20, 30, 40]\nfor i in range(len(numbers)):\n    print(numbers[i+1])";
+    let editor = null, worker = null, pythonReady = false, sid = null, busy = false;
+
+    const $ = (id) => document.getElementById(id);
+
+    require.config({ paths: { vs: "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.0/min/vs" } });
+    require(["vs/editor/editor.main"], function () {
+      editor = monaco.editor.create($("editor"), {
+        value: STARTER, language: "python", minimap: { enabled: false },
+        fontSize: 14, automaticLayout: true,
+      });
+    });
+
+    // ---- Python runner (browser sandbox with a time limit) ----
+    function runPython(code) {
+      return new Promise((resolve) => {
+        if (worker) worker.terminate();
+        worker = new Worker("pyodide-worker.js");
+        const limit = pythonReady ? 5000 : 30000;
+        const timer = setTimeout(() => {
+          worker.terminate(); pythonReady = false;
+          resolve("Timed out after " + limit / 1000 + "s (possible infinite loop)");
+        }, limit);
+        worker.onmessage = (e) => {
+          if (e.data.type === "ready") { pythonReady = true; return; }
+          clearTimeout(timer); resolve(e.data.output);
+        };
+        worker.onerror = () => { clearTimeout(timer); resolve("Worker error"); };
+        worker.postMessage({ code });
+      });
+    }
+
+    // ---- UI helpers ----
+    function showError(msg) { const e = $("error"); e.textContent = msg; e.style.display = msg ? "block" : "none"; }
+    function addMsg(role, text) {
+      const chat = $("chat");
+      const empty = chat.querySelector(".empty"); if (empty) empty.remove();
+      const d = document.createElement("div");
+      d.className = "msg " + role; d.textContent = text;
+      chat.appendChild(d); chat.scrollTop = chat.scrollHeight;
+    }
+    function setBusy(b) {
+      busy = b;
+      $("startBtn").disabled = b || sid !== null;
+      $("sendBtn").disabled = b || sid === null;
+      $("stuckBtn").disabled = b || sid === null;
+      $("attemptBtn").disabled = b || sid === null;
+      $("endBtn").disabled = b || sid === null;
+      $("answer").disabled = b || sid === null;
+      $("runBtn").disabled = b;
+    }
+    async function api(method, path, body) {
+      showError("");
+      try {
+        const r = await fetch(API + path, {
+          method, headers: { "Content-Type": "application/json" },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!r.ok) throw new Error("Server error " + r.status + (r.status === 502 ? " (the AI model may be rate limited, try again in a minute)" : ""));
+        return await r.json();
+      } catch (e) {
+        showError(e.message.includes("Failed to fetch") ? "Cannot reach the tutor server. Is the backend running on port 8000?" : e.message);
+        return null;
+      }
+    }
+
+    // ---- Actions ----
+    $("runBtn").addEventListener("click", async () => {
+      const code = editor.getValue();
+      if (!code.trim()) { $("output").textContent = "Please write or paste some code first."; return; }
+      setBusy(true);
+      $("output").textContent = pythonReady ? "Running..." : "Loading Python (first run takes a few seconds)...";
+      $("output").textContent = await runPython(code);
+      setBusy(false);
+    });
+
+    $("startBtn").addEventListener("click", async () => {
+      const code = editor.getValue();
+      if (!code.trim()) { showError("Please paste some code first."); return; }
+      setBusy(true);
+      $("output").textContent = "Running your code...";
+      const errText = await runPython(code);
+      $("output").textContent = errText;
+      const d = await api("POST", "/sessions", { code, error_text: errText });
+      if (d) {
+        sid = d.session_id;
+        $("chat").innerHTML = "";
+        addMsg("tutor", d.turn.text);
+        $("level").textContent = "Hint level: " + d.turn.hint_level + " / 4";
+        $("reasoning").style.display = "block";
+        $("reasoningBody").innerHTML =
+          "Category: " + d.diagnosis_visible_to_judges.category + "<br>" +
+          "Concept: " + d.diagnosis_visible_to_judges.concept + "<br>" +
+          "Confidence: " + d.diagnosis_visible_to_judges.confidence + "<br>" +
+          "Validator on first turn: " + d.validation;
+      }
+      setBusy(false);
+      if (sid) $("answer").focus();
+    });
+
+    async function send(askedHelp) {
+      const text = askedHelp ? "I'm stuck, can I get a bigger hint?" : $("answer").value.trim();
+      if (!text) { showError("Type an answer first."); return; }
+      addMsg("student", text); $("answer").value = "";
+      setBusy(true);
+      const d = await api("POST", "/sessions/" + sid + "/reply", { answer: text, asked_help: askedHelp });
+      if (d) {
+        addMsg("tutor", d.turn.text);
+        $("level").textContent = "Hint level: " + d.hint_level + " / 4";
+        $("reasoningBody").innerHTML += "<br>Reply judged: " + d.evaluation + ", validator: " + d.validation;
+      }
+      setBusy(false);
+      $("answer").focus();
+    }
+    $("sendBtn").addEventListener("click", () => send(false));
+    $("stuckBtn").addEventListener("click", () => send(true));
+    $("answer").addEventListener("keydown", (e) => { if (e.key === "Enter" && !busy) send(false); });
+
+    $("attemptBtn").addEventListener("click", async () => {
+      const code = editor.getValue();
+      if (!code.trim()) { showError("The editor is empty."); return; }
+      setBusy(true);
+      $("output").textContent = "Running your revised code...";
+      const out = await runPython(code);
+      $("output").textContent = out;
+      const d = await api("POST", "/sessions/" + sid + "/attempt", { code, output: out });
+      if (d) {
+        const f = $("feedback");
+        f.className = d.resolved ? "ok" : "no";
+        f.style.display = "block";
+        f.textContent = (d.resolved ? "Resolved. " : "Not yet. ") + d.feedback;
+      }
+      setBusy(false);
+    });
+
+    $("endBtn").addEventListener("click", async () => {
+      setBusy(true);
+      const d = await api("GET", "/sessions/" + sid + "/summary");
+      if (d) {
+        const s = $("summary");
+        s.style.display = "block";
+        s.innerHTML = "<b>Session summary</b><br>Concept: " + d.concept +
+          "<br>Attempts: " + d.attempts + " | Resolved: " + d.resolved +
+          " | Highest hint level: " + d.max_hint_level +
+          "<p></p>" + (d.summary || "") + "<p><b>Practice:</b> " + (d.exercise || "") + "</p>";
+      }
+      setBusy(false);
+    });
+  </script>
+</body>
+</html>
