@@ -95,11 +95,11 @@
         starter: "const numbers = [10, 20, 30, 40];\nfor (let i = 0; i < numbers.length; i++) {\n  console.log(numbers[i + 1].toFixed(1));\n}",
       },
       java: {
-        label: "Java (paste output)", monaco: "java", worker: null,
+        label: "Java", monaco: "java", worker: null, remote: true,
         starter: "public class Main {\n    public static void main(String[] args) {\n        int[] numbers = {10, 20, 30, 40};\n        for (int i = 0; i < numbers.length; i++) {\n            System.out.println(numbers[i + 1]);\n        }\n    }\n}",
       },
       c: {
-        label: "C (paste output)", monaco: "c", worker: null,
+        label: "C", monaco: "c", worker: null, remote: true,
         starter: "#include <stdio.h>\n\nint main() {\n    int numbers[] = {10, 20, 30, 40};\n    for (int i = 0; i < 4; i++) {\n        printf(\"%d\\n\", numbers[i])\n    }\n    return 0;\n}",
       },
     };
@@ -107,6 +107,8 @@
     let editor = null, worker = null, pythonReady = false, sid = null, busy = false;
     let lang = "python";
     const $ = (id) => document.getElementById(id);
+    let manualMode = false;
+    const canRun = () => !!(LANGS[lang].worker || (LANGS[lang].remote && !manualMode));
 
     // Language selector
     for (const key in LANGS) {
@@ -116,13 +118,15 @@
     }
 
     function applyLanguageUI() {
-      const runnable = !!LANGS[lang].worker;
+      const runnable = canRun();
       $("runBtn").style.display = runnable ? "inline-block" : "none";
       $("output").style.display = runnable ? "block" : "none";
       $("observed").style.display = runnable ? "none" : "block";
-      $("modeNote").textContent = runnable
+      $("modeNote").textContent = LANGS[lang].worker
         ? "Your code runs safely in your browser (5 second limit). It never runs on our server."
-        : "This language is not run in the browser. Run it in your own IDE or compiler and paste the error or output in the box above.";
+        : runnable
+        ? "Your code runs on a secure online compiler service, never on our server."
+        : "The compiler service is unavailable. Run the code in your own IDE and paste the error or output in the box above.";
     }
 
     require.config({ paths: { vs: "https://cdn.jsdelivr.net/npm/monaco-editor@0.52.0/min/vs" } });
@@ -136,6 +140,7 @@
 
     $("lang").addEventListener("change", () => {
       if (sid !== null) return;
+      manualMode = false;
       const current = editor.getValue().trim();
       const isStarter = current === "" || Object.values(LANGS).some((l) => l.starter.trim() === current);
       lang = $("lang").value;
@@ -143,16 +148,35 @@
       if (isStarter) editor.setValue(LANGS[lang].starter);
       $("output").textContent = "Output appears here";
       $("observed").value = "";
+      showError("");
       applyLanguageUI();
     });
 
-    // ---- Code runner (browser sandbox with a time limit) ----
-    function runCode(code) {
-      const file = LANGS[lang].worker;
-      if (!file) return Promise.resolve($("observed").value.trim());
+    // ---- Code runner ----
+    // Python / JavaScript: browser Web Worker sandbox with a time limit.
+    // Java / C: secure online compiler service called through our backend (/run).
+    // Returns null if the compiler service is unavailable (the UI then switches to paste mode).
+    async function runCode(code) {
+      const cfg = LANGS[lang];
+      if (cfg.remote) {
+        if (manualMode) return $("observed").value.trim();
+        try {
+          const r = await fetch(API + "/run", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ language: lang, code }),
+          });
+          if (!r.ok) throw new Error("status " + r.status);
+          return (await r.json()).output;
+        } catch (e) {
+          manualMode = true;
+          applyLanguageUI();
+          showError("The online compiler is unavailable. Run your code in your own IDE, paste the output in the box, then click again.");
+          return null;
+        }
+      }
       return new Promise((resolve) => {
         if (worker) worker.terminate();
-        worker = new Worker(file);
+        worker = new Worker(cfg.worker);
         const isPy = lang === "python";
         const limit = isPy && !pythonReady ? 30000 : 5000;
         const timer = setTimeout(() => {
@@ -208,15 +232,17 @@
       const code = editor.getValue();
       if (!code.trim()) { $("output").textContent = "Please write or paste some code first."; return; }
       setBusy(true);
+      showError("");
       $("output").textContent = lang === "python" && !pythonReady ? "Loading Python (first run takes a few seconds)..." : "Running...";
-      $("output").textContent = await runCode(code);
+      const res = await runCode(code);
+      if (res !== null) $("output").textContent = res;
       setBusy(false);
     });
 
     $("startBtn").addEventListener("click", async () => {
       const code = editor.getValue();
       if (!code.trim()) { showError("Please paste some code first."); return; }
-      const runnable = !!LANGS[lang].worker;
+      let runnable = canRun();
       if (!runnable && !$("observed").value.trim()) {
         showError("Run your code in your own IDE first, then paste the error or output in the box.");
         return;
@@ -226,6 +252,7 @@
       if (runnable) {
         $("output").textContent = "Running your code...";
         errText = await runCode(code);
+        if (errText === null) { setBusy(false); return; }
         $("output").textContent = errText;
       } else {
         errText = $("observed").value.trim();
@@ -269,7 +296,7 @@
     $("attemptBtn").addEventListener("click", async () => {
       const code = editor.getValue();
       if (!code.trim()) { showError("The editor is empty."); return; }
-      const runnable = !!LANGS[lang].worker;
+      let runnable = canRun();
       if (!runnable && !$("observed").value.trim()) {
         showError("Run your revised code in your IDE, then paste the new output in the box.");
         return;
@@ -279,6 +306,7 @@
       if (runnable) {
         $("output").textContent = "Running your revised code...";
         out = await runCode(code);
+        if (out === null) { setBusy(false); return; }
         $("output").textContent = out;
       } else {
         out = $("observed").value.trim();

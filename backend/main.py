@@ -1,10 +1,13 @@
-from pathlib import Path
-from fastapi.staticfiles import StaticFiles
 import json
+import re
+import time
+import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlmodel import Session, select
 
@@ -16,10 +19,12 @@ from tutor_logic import validate_turn, next_hint_level, update_streak
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+ALLOWED_LANGUAGES = {"python", "javascript", "java", "c"}
 
 DIAGNOSE_SYS = """You are a debugging analyst for a Socratic programming tutor.
 Analyze the student's code. Return ONLY JSON with these keys:
@@ -39,6 +44,7 @@ Hint levels: 1 = observation about the symptom, 2 = name the underlying concept,
 4 = a worked micro-example on COMPLETELY DIFFERENT code (different variable names, different data, different task). Never reuse variable names, loops, or lines from the student's code or the diagnosis.
 Match the requested level exactly. Adapt to the student's level.
 Use at most ONE question mark. Do not use code fences unless the hint level is 4.
+Any example or code you mention must use the student's programming language, which is given in the prompt.
 Return ONLY JSON: {"type": "question" or "hint", "text": "...", "hint_level": N}"""
 
 EVAL_SYS = """You judge a student's latest reply in a Socratic debugging session,
@@ -50,6 +56,7 @@ using the hidden diagnosis. Return ONLY JSON: {"evaluation": "understood" or "pa
 FEEDBACK_SYS = """You review a student's revised code in a Socratic debugging session.
 Compare the revised code and its observed output with the hidden diagnosis.
 Do NOT write corrected code and do NOT quote the fix.
+When resolved is false, never name the exact missing or wrong token or line. Describe the symptom only.
 Say what improved and what is still wrong, in 2-3 sentences.
 Return ONLY JSON: {"resolved": true or false, "feedback": "..."}"""
 
@@ -100,17 +107,18 @@ class StartReq(BaseModel):
     problem_context: str = ""
     level: str = "beginner"
 
-ALLOWED_LANGUAGES = {"python", "java", "javascript","c" }
+
 @app.post("/sessions")
 def start(req: StartReq):
     if req.language not in ALLOWED_LANGUAGES:
-        raise HTTPException(400, f"Language {req.language} is not supported.")
+        raise HTTPException(400, "unsupported language")
     with Session(engine) as db:
         s = TutorSession(**req.model_dump())
         diag = Diagnosis(
             **ask_json(
                 DIAGNOSE_SYS,
-                f"Language: {req.language}\nCode:\n{req.code}\nError: {req.error_text}\nContext: {req.problem_context}",
+                f"Language: {req.language}\nCode:\n{req.code}\n"
+                f"Error: {req.error_text}\nContext: {req.problem_context}",
             )
         )
         s.diagnosis_json = diag.model_dump_json()
@@ -192,6 +200,7 @@ def reply(sid: int, req: ReplyReq):
             "validation": validation,
         }
 
+
 class AttemptReq(BaseModel):
     code: str
     output: str = ""
@@ -207,7 +216,7 @@ def attempt(sid: int, req: AttemptReq):
             fb = AttemptFeedback(
                 **ask_json(
                     FEEDBACK_SYS,
-                    f"language: {s.language}\n"
+                    f"Language: {s.language}\n"
                     f"Hidden diagnosis: {s.diagnosis_json}\n"
                     f"Original code:\n{s.code}\n"
                     f"Revised code:\n{req.code}\n"
@@ -215,10 +224,7 @@ def attempt(sid: int, req: AttemptReq):
                 )
             )
         except Exception as e:
-            msg = f"[attempt] LLM/parse error: {type(e).__name__}: {str(e)[:500]}"
-            print(msg)
-            with open("last_error.txt", "w", encoding="utf-8") as f:
-                f.write(msg)
+            print(f"[attempt] LLM/parse error: {type(e).__name__}: {str(e)[:300]}")
             raise HTTPException(502, "Could not review the attempt. Please try again.")
 
         # Safety net: feedback must never contain a line of the reference fix
@@ -259,6 +265,79 @@ def summary(sid: int):
             out = {"summary": "Summary unavailable right now.", "exercise": ""}
         return {**facts, **out}
 
+
+# ---- Run Java and C on the free Wandbox compiler service (never on our server) ----
+WANDBOX = "https://wandbox.org/api"
+_compilers = {}
+
+
+def _pick_compiler(language):
+    if language in _compilers:
+        return _compilers[language]
+    req = urllib.request.Request(WANDBOX + "/list.json", headers={"User-Agent": "ThinkCode"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        items = json.loads(r.read())
+    want = {"c": "C", "java": "Java"}[language]
+    names = [i["name"] for i in items if i.get("language") == want]
+    stable = [n for n in names if "head" not in n]
+    preferred = [n for n in stable if n.startswith("gcc")] or stable or names
+    _compilers[language] = preferred[0]
+    return _compilers[language]
+
+
+class RunReq(BaseModel):
+    language: str
+    code: str
+
+
+@app.post("/run")
+def run_code(req: RunReq):
+    if req.language not in ("c", "java"):
+        raise HTTPException(400, "unsupported language")
+    if len(req.code) > 20000:
+        raise HTTPException(413, "code too long")
+
+    code_to_run = req.code
+    if req.language == "java":
+        # Wandbox saves the file as prog.java, so a public class would be rejected
+        code_to_run = re.sub(r"\bpublic\s+(class|interface|enum|record)\b", r"\1", code_to_run)
+
+    d = None
+    last_err = None
+    for _ in range(3):
+        try:
+            payload = json.dumps(
+                {"code": code_to_run, "compiler": _pick_compiler(req.language), "save": False}
+            ).encode()
+            r = urllib.request.Request(
+                WANDBOX + "/compile.json",
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": "ThinkCode"},
+            )
+            with urllib.request.urlopen(r, timeout=40) as resp:
+                d = json.loads(resp.read())
+            text = (d.get("program_error") or "") + (d.get("compiler_error") or "")
+            if "OCI runtime error" in text or "Resource temporarily unavailable" in text:
+                last_err = "sandbox busy"
+                d = None
+                time.sleep(2)
+                continue
+            break
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {str(e)[:200]}"
+            time.sleep(2)
+    if d is None:
+        print(f"[run] compiler service error: {last_err}")
+        raise HTTPException(502, "compiler service unavailable")
+
+    out = (d.get("program_output") or "") + (d.get("program_error") or "")
+    if not out.strip():
+        out = d.get("compiler_error") or d.get("compiler_message") or ""
+    return {"output": out.strip()[:4000] or "(no output)"}
+
+
+# Must stay LAST: serves the frontend from the same address as the API.
 app.mount(
     "/",
     StaticFiles(directory=Path(__file__).resolve().parent.parent / "frontend", html=True),
