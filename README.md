@@ -72,7 +72,7 @@ $0. Free Gemini tier, SQLite, in-browser code execution, free hosting.
 
 ## Known limitations
 
-- Python only.
+- Python and JavaScript run in the browser sandbox. Java and C use tutor-only mode: the student runs the code in their own IDE and pastes the error or output. Running compilers would need a server-side sandbox, which breaks the zero-cost and no-server-execution rules.
 - The free Gemini tier has a small daily request limit per model; each student reply uses 2 to 4 requests. If it is exceeded the app shows a rate limit message.
 - The leak check compares normalized lines of the hidden fix, so a very different phrasing of the fix is not caught.
 - No user login in the MVP; sessions are anonymous.

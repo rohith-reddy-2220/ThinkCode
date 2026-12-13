@@ -100,7 +100,7 @@ class StartReq(BaseModel):
     problem_context: str = ""
     level: str = "beginner"
 
-ALLOWED_LANGUAGES = {"python", "java", "javascript","C" }
+ALLOWED_LANGUAGES = {"python", "java", "javascript","c" }
 @app.post("/sessions")
 def start(req: StartReq):
     if req.language not in ALLOWED_LANGUAGES:
