@@ -95,19 +95,22 @@ def generate_turn(s, db, level):
 
 class StartReq(BaseModel):
     code: str
+    language: str = "python"
     error_text: str = ""
     problem_context: str = ""
     level: str = "beginner"
 
-
+ALLOWED_LANGUAGES = {"python", "java", "javascript","C" }
 @app.post("/sessions")
 def start(req: StartReq):
+    if req.language not in ALLOWED_LANGUAGES:
+        raise HTTPException(400, f"Language {req.language} is not supported.")
     with Session(engine) as db:
         s = TutorSession(**req.model_dump())
         diag = Diagnosis(
             **ask_json(
                 DIAGNOSE_SYS,
-                f"Code:\n{req.code}\nError: {req.error_text}\nContext: {req.problem_context}",
+                f"Language: {req.language}\nCode:\n{req.code}\nError: {req.error_text}\nContext: {req.problem_context}",
             )
         )
         s.diagnosis_json = diag.model_dump_json()
@@ -204,6 +207,7 @@ def attempt(sid: int, req: AttemptReq):
             fb = AttemptFeedback(
                 **ask_json(
                     FEEDBACK_SYS,
+                    f"language: {s.language}\n"
                     f"Hidden diagnosis: {s.diagnosis_json}\n"
                     f"Original code:\n{s.code}\n"
                     f"Revised code:\n{req.code}\n"
